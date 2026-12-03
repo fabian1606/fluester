@@ -1,0 +1,27 @@
+[package]
+name = "fluester"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["macos-private-api", "tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+serde_json = "1"
+cpal = "0.15"
+arboard = "3"
+core-graphics = "0.24"
+core-foundation = "0.10"
+transcribe-rs = { version = "0.3", features = ["onnx"] }
+# transcribe-rs 0.3 ist nur mit genau dieser ort-Vorabversion kompatibel
+ort = "=2.0.0-rc.12"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

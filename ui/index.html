@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Flüster</title>
+<style>
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+  body { display: flex; justify-content: center; user-select: none; -webkit-user-select: none; }
+
+  #orb {
+    --ring: rgba(255, 255, 255, 0.14);
+    margin-top: 6px;
+    width: 46px; height: 46px; border-radius: 50%;
+    background: #0b0b0d;
+    box-shadow: 0 0 0 1px var(--ring), 0 6px 18px rgba(0, 0, 0, 0.35);
+    display: flex; align-items: center; justify-content: center; gap: 3px;
+    opacity: 0; transform: translateY(-22px) scale(0.35);
+    transition: transform 0.28s cubic-bezier(0.3, 1.4, 0.5, 1), opacity 0.18s ease, box-shadow 0.2s;
+  }
+  #orb.on { opacity: 1; transform: none; }
+  #orb.error { --ring: rgba(255, 82, 82, 0.95); }
+
+  .bar {
+    width: 3px; height: 4px; border-radius: 2px; background: #fff;
+    transition: background 0.2s;
+  }
+  #orb.transcribing .bar { background: rgba(255, 255, 255, 0.55); }
+  #orb.error .bar { background: #ff5252; }
+
+  /* Aufnahme-Modus für einen neuen Kurzbefehl: Kreis wird zur Pille mit Text */
+  #hint { display: none; color: #fff; font: 500 11px/1 -apple-system, system-ui, sans-serif; white-space: nowrap; }
+  #orb.capture { width: auto; padding: 0 14px; border-radius: 23px; }
+  #orb.capture .bar { display: none; }
+  #orb.capture #hint { display: block; }
+  @media (prefers-reduced-motion: reduce) { #orb { transition: opacity 0.18s; transform: none; } }
+</style>
+</head>
+<body>
+<div id="orb"><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><span id="hint">Tastenkombi drücken …</span></div>
+<script>
+  const orb = document.getElementById("orb");
+  const bars = [...orb.querySelectorAll(".bar")];
+  const mid = (bars.length - 1) / 2;
+  const MIN = 4, MAX = 28;
+
+  let state = "idle";
+  let target = 0;                      // letzter Pegel vom Mikrofon (0..1)
+  let lastLevelAt = 0;
+  const shown = bars.map(() => 0);     // geglättete Höhe je Balken (0..1)
+  const history = bars.map(() => 0);   // Pegelverlauf, läuft von der Mitte nach außen
+  let lastShift = 0;
+
+  function frame(t) {
+    if (state === "recording") {
+      if (t - lastLevelAt > 150) target = 0;      // kein Signal mehr → abklingen
+      if (t - lastShift > 45) {
+        history.pop();
+        history.unshift(target);
+        lastShift = t;
+      }
+      bars.forEach((bar, i) => {
+        const d = Math.abs(i - mid);
+        // Mitte zeigt den aktuellen Pegel, außen den leicht verzögerten und gedämpften.
+        const lo = history[Math.floor(d)], hi = history[Math.ceil(d)];
+        const want = (lo + (hi - lo) * (d % 1)) * (1 - d * 0.17);
+        shown[i] += (want - shown[i]) * (want > shown[i] ? 0.55 : 0.22);
+      });
+    } else if (state === "transcribing") {
+      bars.forEach((_, i) => {
+        const want = 0.22 + 0.2 * Math.sin(t / 130 - i * 0.75);
+        shown[i] += (want - shown[i]) * 0.2;
+      });
+    } else {
+      shown.forEach((v, i) => (shown[i] = v * 0.8));
+    }
+    bars.forEach((bar, i) => (bar.style.height = MIN + shown[i] * (MAX - MIN) + "px"));
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  function setState(next) {
+    state = next;
+    orb.className = next === "idle" ? "" : "on " + next;
+    if (next === "recording") { history.fill(0); target = 0; }
+  }
+
+  const { listen } = window.__TAURI__.event;
+  listen("state", (e) => setState(e.payload));
+  listen("level", (e) => { target = e.payload; lastLevelAt = performance.now(); });
+</script>
+</body>
+</html>

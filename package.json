@@ -1,0 +1,14 @@
+{
+  "name": "fluester",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "bash scripts/build.sh",
+    "install-app": "bash scripts/build.sh --install",
+    "model": "bash scripts/fetch-model.sh"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}
