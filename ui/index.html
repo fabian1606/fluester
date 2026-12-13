@@ -7,43 +7,72 @@
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
   body { display: flex; justify-content: center; user-select: none; -webkit-user-select: none; }
 
-  #orb {
+  /* Längliche Pille direkt unter der Notch */
+  #pill {
     --ring: rgba(255, 255, 255, 0.14);
     margin-top: 6px;
-    width: 46px; height: 46px; border-radius: 50%;
+    box-sizing: border-box;
+    position: relative;
+    height: 28px; width: 84px; border-radius: 14px;
     background: #0b0b0d;
     box-shadow: 0 0 0 1px var(--ring), 0 6px 18px rgba(0, 0, 0, 0.35);
-    display: flex; align-items: center; justify-content: center; gap: 3px;
-    opacity: 0; transform: translateY(-22px) scale(0.35);
-    transition: transform 0.28s cubic-bezier(0.3, 1.4, 0.5, 1), opacity 0.18s ease, box-shadow 0.2s;
+    display: flex; align-items: center; justify-content: center; gap: 2.5px;
+    opacity: 0; transform: translateY(-18px) scale(0.4);
+    transition: transform 0.28s cubic-bezier(0.3, 1.4, 0.5, 1), opacity 0.18s ease, box-shadow 0.2s,
+      width 0.2s cubic-bezier(0.3, 1.2, 0.5, 1);
   }
-  #orb.on { opacity: 1; transform: none; }
-  #orb.error { --ring: rgba(255, 82, 82, 0.95); }
+  /* Maus darüber: Pille klappt auf, Welle bleibt in der Mitte, links/rechts erscheinen Knöpfe.
+     Maße müssen zu den Konstanten in keys.rs passen (Breite 132, Knöpfe außen). */
+  #pill.recording.hover { width: 132px; }
+  .btn {
+    position: absolute; top: 4px; width: 20px; height: 20px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    opacity: 0; transform: scale(0.5); transition: opacity 0.15s, transform 0.2s, background 0.15s;
+  }
+  .btn svg { width: 11px; height: 11px; fill: none; stroke: #fff; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  #cancel { left: 5px; background: #ff453a; }
+  #pin { right: 5px; background: rgba(255, 255, 255, 0.16); }
+  #pill.latched #pin { background: #fff; }
+  #pill.latched #pin svg { stroke: #0b0b0d; fill: #0b0b0d; }
+  #pill.recording.hover .btn { opacity: 1; transform: none; }
+  #pill.on { opacity: 1; transform: none; }
+  /* Freihändig-Modus: heller Ring zeigt, dass die Aufnahme ohne Halten weiterläuft */
+  #pill.latched { --ring: rgba(255, 255, 255, 0.75); }
+  #pill.error { --ring: rgba(255, 82, 82, 0.95); }
 
   .bar {
-    width: 3px; height: 4px; border-radius: 2px; background: #fff;
+    width: 2.5px; height: 3px; border-radius: 1.25px; background: #fff;
     transition: background 0.2s;
   }
-  #orb.transcribing .bar { background: rgba(255, 255, 255, 0.55); }
-  #orb.error .bar { background: #ff5252; }
+  #pill.transcribing .bar { background: rgba(255, 255, 255, 0.55); }
+  #pill.error .bar { background: #ff5252; }
 
-  /* Aufnahme-Modus für einen neuen Kurzbefehl: Kreis wird zur Pille mit Text */
+  /* Aufnahme-Modus für einen neuen Kurzbefehl: Text statt Balken */
   #hint { display: none; color: #fff; font: 500 11px/1 -apple-system, system-ui, sans-serif; white-space: nowrap; }
-  #orb.capture { width: auto; padding: 0 14px; border-radius: 23px; }
-  #orb.capture .bar { display: none; }
-  #orb.capture #hint { display: block; }
-  @media (prefers-reduced-motion: reduce) { #orb { transition: opacity 0.18s; transform: none; } }
+  #pill.capture { width: auto; padding: 0 14px; }
+  #pill.capture .bar { display: none; }
+  #pill.capture #hint { display: block; }
+  @media (prefers-reduced-motion: reduce) { #pill { transition: opacity 0.18s; transform: none; } }
 </style>
 </head>
 <body>
-<div id="orb"><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><i class="bar"></i><span id="hint">Tastenkombi drücken …</span></div>
+<div id="pill">
+  <div class="btn" id="cancel"><svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6"/></svg></div>
+  <span id="hint">Tastenkombi drücken …</span>
+  <div class="btn" id="pin"><svg viewBox="0 0 12 12"><path d="M4.2 1.5h3.6l-.5 3.2 1.9 1.9H2.8l1.9-1.9z"/><path d="M6 6.6v4"/></svg></div>
+</div>
 <script>
-  const orb = document.getElementById("orb");
-  const bars = [...orb.querySelectorAll(".bar")];
-  const mid = (bars.length - 1) / 2;
-  const MIN = 4, MAX = 28;
+  const pill = document.getElementById("pill");
+  const BARS = 11, MIN = 3, MAX = 18;
+  const bars = Array.from({ length: BARS }, () => {
+    const b = document.createElement("i");
+    b.className = "bar";
+    pill.insertBefore(b, document.getElementById("hint"));
+    return b;
+  });
+  const mid = (BARS - 1) / 2;
 
-  let state = "idle";
+  let state = "idle", latched = false, hover = false;
   let target = 0;                      // letzter Pegel vom Mikrofon (0..1)
   let lastLevelAt = 0;
   const shown = bars.map(() => 0);     // geglättete Höhe je Balken (0..1)
@@ -53,7 +82,7 @@
   function frame(t) {
     if (state === "recording") {
       if (t - lastLevelAt > 150) target = 0;      // kein Signal mehr → abklingen
-      if (t - lastShift > 45) {
+      if (t - lastShift > 40) {
         history.pop();
         history.unshift(target);
         lastShift = t;
@@ -62,12 +91,12 @@
         const d = Math.abs(i - mid);
         // Mitte zeigt den aktuellen Pegel, außen den leicht verzögerten und gedämpften.
         const lo = history[Math.floor(d)], hi = history[Math.ceil(d)];
-        const want = (lo + (hi - lo) * (d % 1)) * (1 - d * 0.17);
+        const want = (lo + (hi - lo) * (d % 1)) * (1 - (d / (mid + 1)) * 0.6);
         shown[i] += (want - shown[i]) * (want > shown[i] ? 0.55 : 0.22);
       });
     } else if (state === "transcribing") {
       bars.forEach((_, i) => {
-        const want = 0.22 + 0.2 * Math.sin(t / 130 - i * 0.75);
+        const want = 0.25 + 0.22 * Math.sin(t / 130 - i * 0.6);
         shown[i] += (want - shown[i]) * 0.2;
       });
     } else {
@@ -78,14 +107,20 @@
   }
   requestAnimationFrame(frame);
 
+  function render() {
+    const rec = state === "recording";
+    pill.className = state === "idle" ? "" : "on " + state + (latched && rec ? " latched" : "") + (hover && rec ? " hover" : "");
+  }
   function setState(next) {
+    if (next === "recording" && state !== "recording") { history.fill(0); target = 0; }
     state = next;
-    orb.className = next === "idle" ? "" : "on " + next;
-    if (next === "recording") { history.fill(0); target = 0; }
+    render();
   }
 
   const { listen } = window.__TAURI__.event;
   listen("state", (e) => setState(e.payload));
+  listen("latched", (e) => { latched = e.payload; render(); });
+  listen("hover", (e) => { hover = e.payload; render(); });
   listen("level", (e) => { target = e.payload; lastLevelAt = performance.now(); });
 </script>
 </body>

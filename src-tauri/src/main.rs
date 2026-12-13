@@ -12,30 +12,34 @@ mod paste;
 
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, LogicalPosition, Manager};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams};
 use transcribe_rs::onnx::Quantization;
 
-/// false = Toggle (drücken startet, erneut drücken stoppt), true = Push-to-talk (halten).
-static PUSH_TO_TALK: AtomicBool = AtomicBool::new(false);
 const MIN_SAMPLES: usize = audio::TARGET_RATE as usize * 3 / 10;
-const DEFAULT_SHORTCUT: &str = "Control+Alt+Space";
-const SHORTCUTS: &[(&str, &str)] = &[
-    ("Alt+Space", "⌥ Leertaste"),
-    ("Control+Alt+Space", "⌃⌥ Leertaste"),
-    ("Command+Shift+D", "⌘⇧ D"),
-    ("F5", "F5"),
-    ("RightCommand", "Rechte ⌘-Taste"),
-];
+
+/// Die zwei Kurzbefehle der App.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    /// Gedrückt halten = aufnehmen (Push-to-talk).
+    Hold,
+    /// Freihändig: Aufnahme läuft weiter, bis das Kürzel oder die Halten-Taste erneut gedrückt wird.
+    Toggle,
+}
+const DEFAULT_HOLD: &str = "RightCommand";
+const DEFAULT_TOGGLE: &str = "RightCommand+Space";
+
+/// Welcher Kurzbefehl im Aufnahme-Modus gerade neu belegt wird (0 = Halten, 1 = Freihändig).
+static CAPTURE_ROLE: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -44,16 +48,30 @@ enum Phase {
     Transcribing,
 }
 
+struct Shortcuts {
+    hold: String,
+    toggle: String,
+}
+
 struct State {
     phase: Mutex<Phase>,
+    /// Halten-Taste ist gerade unten (filtert Tastenwiederholung).
     key_down: AtomicBool,
-    shortcut: Mutex<String>,
+    /// Aufnahme läuft freihändig weiter, auch wenn die Halten-Taste losgelassen wird.
+    latched: AtomicBool,
+    shortcuts: Mutex<Shortcuts>,
     audio: Sender<audio::Cmd>,
     jobs: Sender<Vec<f32>>,
-    shortcut_items: Mutex<Vec<(String, CheckMenuItem<tauri::Wry>)>>,
-    custom_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
-    mode_items: Mutex<Vec<(bool, CheckMenuItem<tauri::Wry>)>>,
-    access_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    menu_items: Mutex<Option<MenuItems>>,
+}
+
+struct MenuItems {
+    menu: Menu<tauri::Wry>,
+    hold: MenuItem<tauri::Wry>,
+    toggle: MenuItem<tauri::Wry>,
+    /// Warnhinweis; steht nur im Menü, solange eine Berechtigung fehlt.
+    access: MenuItem<tauri::Wry>,
+    access_shown: bool,
 }
 
 pub fn write_log(msg: &str) {
@@ -78,12 +96,51 @@ fn set_phase(app: &AppHandle, phase: Phase) {
         Phase::Transcribing => "transcribing",
     };
     let _ = app.emit("state", name);
+    // Knöpfe der Pille gibt es nur während der Aufnahme.
+    keys::PILL_ACTIVE.store(phase == Phase::Recording, Ordering::SeqCst);
+    if phase != Phase::Recording && keys::HOVER.swap(false, Ordering::SeqCst) {
+        let _ = app.emit("hover", false);
+    }
 }
 
-fn start_recording(app: &AppHandle) {
+fn on_hover(app: &AppHandle, hover: bool) {
+    let _ = app.emit("hover", hover);
+}
+
+/// Klick auf einen Knopf der Pille.
+fn on_click(app: &AppHandle, click: keys::Click) {
+    let state = app.state::<State>();
+    if *state.phase.lock().unwrap() != Phase::Recording {
+        return;
+    }
+    match click {
+        keys::Click::Cancel => cancel_recording(app),
+        // Anheften = freihändig weiterlaufen lassen. Erneuter Klick löst wieder
+        // und beendet die Aufnahme, falls die Halten-Taste nicht gedrückt ist.
+        keys::Click::Pin => {
+            if !state.latched.load(Ordering::SeqCst) {
+                logf!("Freihändig-Modus an (angeheftet)");
+                set_latched(app, true);
+            } else {
+                set_latched(app, false);
+                if !state.key_down.load(Ordering::SeqCst) {
+                    stop_recording(app, true);
+                }
+            }
+        }
+    }
+}
+
+fn set_latched(app: &AppHandle, latched: bool) {
+    app.state::<State>().latched.store(latched, Ordering::SeqCst);
+    let _ = app.emit("latched", latched);
+}
+
+fn start_recording(app: &AppHandle, latched: bool) {
     let _ = app.state::<State>().audio.send(audio::Cmd::Start);
     let _ = app.global_shortcut().register("Escape");
-    logf!("Aufnahme gestartet");
+    logf!("Aufnahme gestartet{}", if latched { " (freihändig)" } else { "" });
+    set_latched(app, latched);
     set_phase(app, Phase::Recording);
 }
 
@@ -106,16 +163,6 @@ fn stop_recording(app: &AppHandle, transcribe: bool) {
     let _ = state.jobs.send(samples);
 }
 
-fn on_shortcut(app: &AppHandle, shortcut: &Shortcut, pressed: bool) {
-    if shortcut.key == Code::Escape && shortcut.mods.is_empty() {
-        if pressed {
-            cancel_recording(app);
-        }
-        return;
-    }
-    trigger(app, pressed);
-}
-
 fn cancel_recording(app: &AppHandle) {
     let state = app.state::<State>();
     let phase = *state.phase.lock().unwrap();
@@ -125,26 +172,62 @@ fn cancel_recording(app: &AppHandle) {
     }
 }
 
-/// Auslöser gedrückt/losgelassen – egal ob Tastenkombination oder Einzeltaste.
-fn trigger(app: &AppHandle, pressed: bool) {
+/// Halten-Kurzbefehl gedrückt/losgelassen.
+fn on_hold(app: &AppHandle, pressed: bool) {
     let state = app.state::<State>();
     let phase = *state.phase.lock().unwrap();
+    let latched = state.latched.load(Ordering::SeqCst);
 
     if pressed {
-        // Tastenwiederholung beim Halten ignorieren.
         if state.key_down.swap(true, Ordering::SeqCst) {
-            return;
+            return; // Tastenwiederholung
         }
         match phase {
-            Phase::Idle => start_recording(app),
-            Phase::Recording => stop_recording(app, true),
-            Phase::Transcribing => {}
+            Phase::Idle => start_recording(app, false),
+            // Freihändige Aufnahme endet mit dem nächsten Druck auf die Halten-Taste.
+            Phase::Recording if latched => stop_recording(app, true),
+            _ => {}
         }
     } else {
         state.key_down.store(false, Ordering::SeqCst);
-        if phase == Phase::Recording && PUSH_TO_TALK.load(Ordering::SeqCst) {
+        if phase == Phase::Recording && !latched {
             stop_recording(app, true);
         }
+    }
+}
+
+/// Freihändig-Kurzbefehl gedrückt.
+fn on_toggle(app: &AppHandle) {
+    let state = app.state::<State>();
+    let phase = *state.phase.lock().unwrap();
+    match phase {
+        Phase::Idle => start_recording(app, true),
+        Phase::Recording if !state.latched.load(Ordering::SeqCst) => {
+            logf!("Freihändig-Modus an");
+            set_latched(app, true);
+        }
+        Phase::Recording => stop_recording(app, true),
+        Phase::Transcribing => {}
+    }
+}
+
+/// Handler für Kurzbefehle, die über das System registriert sind (normale Kombinationen).
+fn on_global_shortcut(app: &AppHandle, shortcut: &Shortcut, pressed: bool) {
+    if shortcut.key == Code::Escape && shortcut.mods.is_empty() {
+        if pressed {
+            cancel_recording(app);
+        }
+        return;
+    }
+    let (hold, toggle) = {
+        let s = app.state::<State>();
+        let sc = s.shortcuts.lock().unwrap();
+        (Shortcut::from_str(&sc.hold).ok(), Shortcut::from_str(&sc.toggle).ok())
+    };
+    if hold.as_ref() == Some(shortcut) {
+        on_hold(app, pressed);
+    } else if toggle.as_ref() == Some(shortcut) && pressed {
+        on_toggle(app);
     }
 }
 
@@ -155,7 +238,7 @@ fn spawn_transcriber(app: AppHandle, model_dir: PathBuf) -> Sender<Vec<f32>> {
         let mut model = match ParakeetModel::load(&model_dir, &Quantization::Int8) {
             Ok(m) => Some(m),
             Err(e) => {
-                crate::logf!("Modell konnte nicht geladen werden ({}): {e}", model_dir.display());
+                logf!("Modell konnte nicht geladen werden ({}): {e}", model_dir.display());
                 None
             }
         };
@@ -188,7 +271,7 @@ fn spawn_transcriber(app: AppHandle, model_dir: PathBuf) -> Sender<Vec<f32>> {
                     }
                 },
                 Err(e) => {
-                    crate::logf!("Transkription: {e}");
+                    logf!("Transkription: {e}");
                     false
                 }
             };
@@ -213,14 +296,14 @@ fn watch_permissions(app: AppHandle) {
                 logf!("Bedienungshilfen: {}, Tastatur-Lauscher: {}", now.0, now.1);
                 let h = app.clone();
                 let _ = app.run_on_main_thread(move || {
-                    if let Some(item) = h.state::<State>().access_item.lock().unwrap().as_ref() {
-                        let text = match now {
-                            (true, true) => "✓ Berechtigungen erteilt",
-                            (true, false) => "Tastatur-Lauscher startet …",
-                            (false, _) => "⚠ Bedienungshilfen freigeben (nötig fürs Einfügen) – klicken",
-                        };
-                        let _ = item.set_text(text);
-                        let _ = item.set_enabled(now != (true, true));
+                    if let Some(items) = h.state::<State>().menu_items.lock().unwrap().as_mut() {
+                        let missing = !now.0;
+                        if missing && !items.access_shown {
+                            let _ = items.menu.insert(&items.access, 0);
+                        } else if !missing && items.access_shown {
+                            let _ = items.menu.remove(&items.access);
+                        }
+                        items.access_shown = missing;
                     }
                 });
             }
@@ -238,100 +321,86 @@ fn model_dir(app: &AppHandle) -> PathBuf {
     }
 }
 
+// ---------- Kurzbefehle ----------
+
+fn valid(role: Role, s: &str) -> bool {
+    keys::modifier_keycode(s).is_some()
+        || Shortcut::from_str(s).is_ok()
+        || (role == Role::Toggle && keys::sided_combo(s).is_some())
+}
+
+fn activate(app: &AppHandle, role: Role, s: &str) {
+    if let Some(code) = keys::modifier_keycode(s) {
+        match role {
+            Role::Hold => keys::HOLD_MOD.store(code, Ordering::SeqCst),
+            Role::Toggle => {
+                keys::TOGGLE_KEY.store(-1, Ordering::SeqCst);
+                keys::TOGGLE_MOD.store(code, Ordering::SeqCst);
+            }
+        }
+    } else if let (Role::Toggle, Some((m, k))) = (role, keys::sided_combo(s)) {
+        keys::TOGGLE_KEY.store(k, Ordering::SeqCst);
+        keys::TOGGLE_MOD.store(m, Ordering::SeqCst);
+    } else if let Err(e) = app.global_shortcut().register(s) {
+        logf!("Kurzbefehl {s}: {e}");
+    }
+}
+
+fn deactivate(app: &AppHandle, role: Role, s: &str) {
+    match role {
+        Role::Hold => keys::HOLD_MOD.store(-1, Ordering::SeqCst),
+        Role::Toggle => keys::TOGGLE_MOD.store(-1, Ordering::SeqCst),
+    }
+    if Shortcut::from_str(s).is_ok() {
+        let _ = app.global_shortcut().unregister(s);
+    }
+}
+
 fn config_file(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_config_dir().ok().map(|d| d.join("config.json"))
 }
 
-fn load_config(app: &AppHandle) -> String {
+fn load_config(app: &AppHandle) -> Shortcuts {
     let cfg = config_file(app)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .unwrap_or_default();
-    PUSH_TO_TALK.store(cfg["mode"] == "push-to-talk", Ordering::SeqCst);
-    cfg["shortcut"]
-        .as_str()
-        .filter(|s| shortcut_valid(s))
-        .unwrap_or(DEFAULT_SHORTCUT)
-        .to_string()
+    let get = |key: &str, role, default: &str| {
+        cfg[key].as_str().filter(|s| valid(role, s)).unwrap_or(default).to_string()
+    };
+    Shortcuts {
+        hold: get("hold", Role::Hold, DEFAULT_HOLD),
+        toggle: get("toggle", Role::Toggle, DEFAULT_TOGGLE),
+    }
 }
 
-fn save_config(app: &AppHandle, shortcut: &str) {
-    let Some(path) = config_file(app) else { return };
-    let mode = if PUSH_TO_TALK.load(Ordering::SeqCst) { "push-to-talk" } else { "toggle" };
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
-    let _ = std::fs::write(path, serde_json::json!({ "shortcut": shortcut, "mode": mode }).to_string());
-}
-
-fn set_mode(app: &AppHandle, push_to_talk: bool) {
-    cancel_recording(app);
-    PUSH_TO_TALK.store(push_to_talk, Ordering::SeqCst);
+/// Setzt beide Kurzbefehle neu (Main-Thread), speichert sie und aktualisiert das Menü.
+fn set_shortcuts(app: &AppHandle, hold: &str, toggle: &str) {
     let state = app.state::<State>();
-    for (ptt, item) in state.mode_items.lock().unwrap().iter() {
-        let _ = item.set_checked(*ptt == push_to_talk);
-    }
-    save_config(app, &state.shortcut.lock().unwrap());
-}
-
-fn shortcut_valid(s: &str) -> bool {
-    keys::modifier_keycode(s).is_some() || Shortcut::from_str(s).is_ok()
-}
-
-fn activate(app: &AppHandle, shortcut: &str) -> bool {
-    if let Some(code) = keys::modifier_keycode(shortcut) {
-        keys::MODIFIER_TRIGGER.store(code, Ordering::SeqCst);
-        // Einzeltasten brauchen den Tastatur-Lauscher und damit die Freigabe.
-        if !keys::TAP_ACTIVE.load(Ordering::SeqCst) {
-            paste::accessibility_granted(true);
+    let mut sc = state.shortcuts.lock().unwrap();
+    deactivate(app, Role::Hold, &sc.hold);
+    deactivate(app, Role::Toggle, &sc.toggle);
+    if valid(Role::Hold, hold) && valid(Role::Toggle, toggle) && hold != toggle {
+        sc.hold = hold.to_string();
+        sc.toggle = toggle.to_string();
+        if let Some(path) = config_file(app) {
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let _ = std::fs::write(path, serde_json::json!({ "hold": hold, "toggle": toggle }).to_string());
         }
-        return true;
-    }
-    match app.global_shortcut().register(shortcut) {
-        Ok(()) => true,
-        Err(e) => {
-            crate::logf!("Kurzbefehl {shortcut}: {e}");
-            false
-        }
-    }
-}
-
-fn deactivate(app: &AppHandle, shortcut: &str) {
-    if keys::modifier_keycode(shortcut).is_some() {
-        keys::MODIFIER_TRIGGER.store(-1, Ordering::SeqCst);
+        logf!("Kurzbefehle: Halten {hold}, Freihändig {toggle}");
     } else {
-        let _ = app.global_shortcut().unregister(shortcut);
+        logf!("Kurzbefehl abgelehnt: Halten {hold}, Freihändig {toggle}");
     }
+    activate(app, Role::Hold, &sc.hold);
+    activate(app, Role::Toggle, &sc.toggle);
+    if let Some(items) = state.menu_items.lock().unwrap().as_ref() {
+        let _ = items.hold.set_text(format!("Halten: {} …", keys::label(&sc.hold)));
+        let _ = items.toggle.set_text(format!("Toggle: {} …", keys::label(&sc.toggle)));
+    };
 }
 
-/// Muss auf dem Main-Thread laufen (Menü + Kurzbefehl-Registrierung).
-fn change_shortcut(app: &AppHandle, new: &str) {
-    let state = app.state::<State>();
-    let mut current = state.shortcut.lock().unwrap();
-    deactivate(app, &current);
-    if shortcut_valid(new) && activate(app, new) {
-        *current = new.to_string();
-        save_config(app, new);
-    } else {
-        activate(app, &current);
-    }
-    refresh_menu(&state, &current);
-}
-
-fn refresh_menu(state: &State, current: &str) {
-    let mut preset = false;
-    for (id, item) in state.shortcut_items.lock().unwrap().iter() {
-        preset |= id == current;
-        let _ = item.set_checked(id == current);
-    }
-    if let Some(item) = state.custom_item.lock().unwrap().as_ref() {
-        let text = if preset { "Eigene: –".to_string() } else { format!("Eigene: {}", keys::label(current)) };
-        let _ = item.set_text(text);
-        let _ = item.set_checked(!preset);
-        let _ = item.set_enabled(!preset);
-    }
-}
-
-/// Aufnahme-Modus: die nächste Tastenkombination wird der neue Kurzbefehl.
-fn begin_capture(app: &AppHandle) {
+/// Aufnahme-Modus: die nächste Taste/Kombination wird der neue Kurzbefehl für `role`.
+fn begin_capture(app: &AppHandle, role: Role) {
     if !keys::TAP_ACTIVE.load(Ordering::SeqCst) {
         paste::accessibility_granted(true);
         let _ = app.emit("state", "error");
@@ -343,80 +412,69 @@ fn begin_capture(app: &AppHandle) {
         return;
     }
     cancel_recording(app);
-    let state = app.state::<State>();
-    deactivate(app, &state.shortcut.lock().unwrap());
+    {
+        let state = app.state::<State>();
+        let sc = state.shortcuts.lock().unwrap();
+        deactivate(app, Role::Hold, &sc.hold);
+        deactivate(app, Role::Toggle, &sc.toggle);
+    }
+    CAPTURE_ROLE.store(role as u8, Ordering::SeqCst);
     keys::CAPTURING.store(true, Ordering::SeqCst);
     let _ = app.emit("state", "capture");
 }
 
-fn end_capture(app: &AppHandle, captured: Option<String>) {
+fn end_capture(app: &AppHandle, captured: Option<keys::Captured>) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        let current = handle.state::<State>().shortcut.lock().unwrap().clone();
-        change_shortcut(&handle, captured.as_deref().unwrap_or(&current));
+        let (mut hold, mut toggle) = {
+            let s = handle.state::<State>();
+            let sc = s.shortcuts.lock().unwrap();
+            (sc.hold.clone(), sc.toggle.clone())
+        };
+        let for_toggle = CAPTURE_ROLE.load(Ordering::SeqCst) == Role::Toggle as u8;
+        let new = captured.and_then(|c| match c {
+            keys::Captured::Solo(name) => Some(name),
+            keys::Captured::Combo { plain, sided } => {
+                // „Taste bei gehaltener Halten-Taste“ nur fürs Freihändig-Kürzel und nur
+                // mit der Halten-Taste selbst – sonst ein normaler Kurzbefehl.
+                let with_hold_key = sided.filter(|s| for_toggle && s.split_once('+').is_some_and(|(m, _)| m == hold));
+                with_hold_key.or(plain)
+            }
+        });
+        if let Some(new) = new {
+            if for_toggle { toggle = new } else { hold = new }
+        }
+        set_shortcuts(&handle, &hold, &toggle);
         let _ = handle.emit("state", "idle");
     });
 }
 
-type Check = CheckMenuItem<tauri::Wry>;
-type TrayItems = (Vec<(String, Check)>, Check, Vec<(bool, Check)>, MenuItem<tauri::Wry>);
-
-fn build_tray(app: &AppHandle) -> tauri::Result<TrayItems> {
-    let mut items = Vec::new();
-    let submenu = Submenu::new(app, "Kurzbefehl", true)?;
-    for (id, label) in SHORTCUTS {
-        let item = CheckMenuItem::with_id(app, format!("sc:{id}"), label, true, false, None::<&str>)?;
-        submenu.append(&item)?;
-        items.push((id.to_string(), item));
-    }
-    let custom = CheckMenuItem::with_id(app, "custom", "Eigene: –", false, false, None::<&str>)?;
-    let capture = MenuItem::with_id(app, "capture", "Tastenkombi aufnehmen …", true, None::<&str>)?;
-    submenu.append_items(&[&PredefinedMenuItem::separator(app)?, &custom, &capture])?;
-    let ptt = PUSH_TO_TALK.load(Ordering::SeqCst);
-    let toggle_item = CheckMenuItem::with_id(app, "mode:toggle", "Toggle – drücken startet, erneut drücken stoppt", true, !ptt, None::<&str>)?;
-    let ptt_item = CheckMenuItem::with_id(app, "mode:ptt", "Push-to-talk – gedrückt halten", true, ptt, None::<&str>)?;
-    let hint = MenuItem::new(app, "Esc bricht die Aufnahme ab", false, None::<&str>)?;
-    let access = MenuItem::with_id(app, "access", "Bedienungshilfen: wird geprüft …", false, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Flüster beenden", true, Some("Cmd+Q"))?;
-    let menu = Menu::with_items(
-        app,
-        &[
-            &toggle_item,
-            &ptt_item,
-            &PredefinedMenuItem::separator(app)?,
-            &submenu,
-            &hint,
-            &PredefinedMenuItem::separator(app)?,
-            &access,
-            &PredefinedMenuItem::separator(app)?,
-            &quit,
-        ],
-    )?;
+fn build_tray(app: &AppHandle) -> tauri::Result<MenuItems> {
+    let none = None::<&str>;
+    // Klick auf einen der beiden Einträge belegt die Taste neu.
+    let hold = MenuItem::with_id(app, "set:hold", "Halten: –", true, none)?;
+    let toggle = MenuItem::with_id(app, "set:toggle", "Toggle: –", true, none)?;
+    let access = MenuItem::with_id(app, "access", "⚠ Bedienungshilfen freigeben …", true, none)?;
+    let quit = MenuItem::with_id(app, "quit", "Beenden", true, Some("Cmd+Q"))?;
+    let menu = Menu::with_items(app, &[&hold, &toggle, &PredefinedMenuItem::separator(app)?, &quit])?;
 
     TrayIconBuilder::new()
         .icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "quit" => app.exit(0),
-            "capture" => begin_capture(app),
+            "set:hold" => begin_capture(app, Role::Hold),
+            "set:toggle" => begin_capture(app, Role::Toggle),
             "access" => {
                 paste::accessibility_granted(true);
                 let _ = std::process::Command::new("open")
                     .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
                     .spawn();
             }
-            "mode:toggle" => set_mode(app, false),
-            "mode:ptt" => set_mode(app, true),
-            // Klick auf den eigenen Kurzbefehl soll ihn nicht abwählen.
-            "custom" => refresh_menu(&app.state::<State>(), &app.state::<State>().shortcut.lock().unwrap()),
-            id => {
-                if let Some(sc) = id.strip_prefix("sc:") {
-                    change_shortcut(app, sc);
-                }
-            }
+            _ => {}
         })
         .build(app)?;
-    Ok((items, custom, vec![(false, toggle_item), (true, ptt_item)], access))
+    Ok(MenuItems { menu, hold, toggle, access, access_shown: false })
 }
 
 /// Setzt das Overlay mittig direkt unter die Notch bzw. Menüleiste.
@@ -430,7 +488,11 @@ fn place_overlay(app: &AppHandle) {
         // Höhe der Menüleiste; auf Notch-Displays mindestens die Notch-Höhe.
         let top = (mon.work_area().position.y - mon.position().y) as f64 / scale;
         let win_w = win.outer_size().map(|s| s.width as f64 / scale).unwrap_or(160.0);
-        let _ = win.set_position(LogicalPosition::new(left + (width - win_w) / 2.0, top.max(38.0)));
+        let top = top.max(38.0);
+        let _ = win.set_position(LogicalPosition::new(left + (width - win_w) / 2.0, top));
+        // Für Hover/Klick-Erkennung: Mitte und Oberkante der Pille (6 pt Abstand im Fenster).
+        keys::PILL_CX.store((left + width / 2.0).round() as i64, Ordering::SeqCst);
+        keys::PILL_TOP.store((top + 6.0).round() as i64, Ordering::SeqCst);
     }
 }
 
@@ -439,7 +501,7 @@ fn main() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
-                    on_shortcut(app, shortcut, event.state == ShortcutState::Pressed)
+                    on_global_shortcut(app, shortcut, event.state == ShortcutState::Pressed)
                 })
                 .build(),
         )
@@ -448,45 +510,46 @@ fn main() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let handle = app.handle().clone();
 
-            let shortcut = load_config(&handle);
-            let (items, custom, modes, access) = build_tray(&handle)?;
+            let shortcuts = load_config(&handle);
+            let (hold, toggle) = (shortcuts.hold.clone(), shortcuts.toggle.clone());
+            let items = build_tray(&handle)?;
             app.manage(State {
                 phase: Mutex::new(Phase::Idle),
                 key_down: AtomicBool::new(false),
-                shortcut: Mutex::new(shortcut.clone()),
+                latched: AtomicBool::new(false),
+                shortcuts: Mutex::new(shortcuts),
                 audio: audio::spawn(handle.clone()),
                 jobs: spawn_transcriber(handle.clone(), model_dir(&handle)),
-                shortcut_items: Mutex::new(items),
-                custom_item: Mutex::new(Some(custom)),
-                mode_items: Mutex::new(modes),
-                access_item: Mutex::new(Some(access)),
+                menu_items: Mutex::new(Some(items)),
             });
             keys::spawn(
                 handle.clone(),
-                keys::Callbacks { trigger, interrupted: cancel_recording, captured: end_capture },
+                keys::Callbacks {
+                    hover: on_hover,
+                    click: on_click,
+                    hold: on_hold,
+                    toggle: on_toggle,
+                    captured: end_capture,
+                },
             );
-            activate(&handle, &shortcut);
-            refresh_menu(&app.state::<State>(), &shortcut);
+            set_shortcuts(&handle, &hold, &toggle);
 
-            // Nur für Tests: startet nach 3 s den Aufnahme-Modus für einen neuen Kurzbefehl.
+            // Nur für Tests: startet nach 3 s den Aufnahme-Modus (Wert "toggle" oder "hold").
             #[cfg(debug_assertions)]
-            if std::env::var_os("FLUESTER_CAPTURE").is_some() {
+            if let Ok(role) = std::env::var("FLUESTER_CAPTURE") {
                 let h = handle.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(3));
                     let h2 = h.clone();
-                    let _ = h.run_on_main_thread(move || begin_capture(&h2));
+                    let role = if role == "toggle" { Role::Toggle } else { Role::Hold };
+                    let _ = h.run_on_main_thread(move || begin_capture(&h2, role));
                 });
             }
 
             place_overlay(&handle);
-            // Fragt einmalig nach der Bedienungshilfen-Freigabe (für ⌘V und Einzeltasten).
+            // Fragt einmalig nach der Bedienungshilfen-Freigabe (für Tasten und ⌘V).
             let trusted = paste::accessibility_granted(true);
-            logf!(
-                "Start v{}: Kurzbefehl {shortcut}, Push-to-talk {}, Bedienungshilfen {trusted}",
-                env!("CARGO_PKG_VERSION"),
-                PUSH_TO_TALK.load(Ordering::SeqCst)
-            );
+            logf!("Start v{}: Bedienungshilfen {trusted}", env!("CARGO_PKG_VERSION"));
             watch_permissions(handle.clone());
             Ok(())
         })

@@ -3,9 +3,11 @@
 Minimale Diktier-App für macOS (Tauri). Kurzbefehl drücken, sprechen, Text landet an der Cursorposition.
 Die Erkennung läuft komplett lokal mit NVIDIA Parakeet TDT 0.6b v3 (ONNX, int8) – mehrsprachig inkl. Deutsch.
 
-- Modus im Menüleisten-Icon umschaltbar: **Toggle** (drücken startet, erneut drücken stoppt) oder **Push-to-talk** (gedrückt halten) · **Esc** bricht ab
-- Standard-Kurzbefehl: ⌃⌥ Leertaste. Im Menüleisten-Icon wählbar: Vorgaben, die rechte ⌘-Taste allein oder über „Tastenkombi aufnehmen …“ eine beliebige Kombination (auch eine einzelne ⌘/⌥/⌃/⇧-Taste – links und rechts werden unterschieden – oder fn)
-- Unter der Notch erscheint während der Aufnahme ein Kreis mit Mikrofonpegel
+- **Halten (Push-to-talk):** rechte ⌘-Taste gedrückt halten, loslassen fügt den Text ein
+- **Freihändig (Toggle):** bei gehaltener rechter ⌘-Taste die Leertaste drücken – die Aufnahme läuft weiter, bis die rechte ⌘-Taste erneut gedrückt wird
+- Maus über die Pille: links ein roter Abbrechen-Knopf, rechts ein Knopf zum Anheften (Aufnahme läuft freihändig weiter)
+- Beide Kurzbefehle sind per Klick im Menüleisten-Icon frei belegbar (Einzeltaste – links/rechts unterschieden – oder Tastenkombination) · **Esc** bricht ab
+- Unter der Notch erscheint während der Aufnahme eine kleine Pille mit Mikrofonpegel
 
 ## Entwickeln & Bauen
 
