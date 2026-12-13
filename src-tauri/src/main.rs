@@ -22,8 +22,10 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, LogicalPosition, Manager};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
-use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams};
+use transcribe_rs::onnx::parakeet::ParakeetModel;
 use transcribe_rs::onnx::Quantization;
+use transcribe_rs::transcriber::{EnergyAdaptiveChunked, EnergyAdaptiveConfig, Transcriber};
+use transcribe_rs::TranscribeOptions;
 
 const MIN_SAMPLES: usize = audio::TARGET_RATE as usize * 3 / 10;
 
@@ -231,6 +233,51 @@ fn on_global_shortcut(app: &AppHandle, shortcut: &Shortcut, pressed: bool) {
     }
 }
 
+/// Parakeet verarbeitet nur begrenzt lange Abschnitte am Stück (bei ~8 Minuten
+/// brach die Inferenz ab). Längere Aufnahmen werden deshalb an Sprechpausen in
+/// Stücke von etwa 45 s geteilt, einzeln transkribiert und wieder zusammengesetzt.
+fn transcribe(model: &mut ParakeetModel, samples: &[f32]) -> Result<String, String> {
+    let mut chunker = EnergyAdaptiveChunked::new(
+        EnergyAdaptiveConfig {
+            target_chunk_secs: 45.0,
+            search_window_secs: 8.0,
+            padding_secs: 0.2,
+            ..Default::default()
+        },
+        TranscribeOptions::default(),
+    );
+    chunker
+        .transcribe(model, samples)
+        .map(|r| r.text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map_err(|e| e.to_string())
+}
+
+/// Sicherungskopie der letzten Aufnahme (16 kHz, 16 bit, mono), damit bei einem
+/// Fehler nichts verloren geht. Wird bei jeder Aufnahme überschrieben.
+fn save_backup(app: &AppHandle, samples: &[f32]) -> Option<PathBuf> {
+    let path = app.path().app_data_dir().ok()?.join("letzte-aufnahme.wav");
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let data_len = (samples.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&audio::TARGET_RATE.to_le_bytes());
+    wav.extend_from_slice(&(audio::TARGET_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        wav.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    std::fs::write(&path, wav).ok()?;
+    Some(path)
+}
+
 /// Lädt das Modell einmalig und arbeitet danach Aufnahmen der Reihe nach ab.
 fn spawn_transcriber(app: AppHandle, model_dir: PathBuf) -> Sender<Vec<f32>> {
     let (tx, rx) = channel::<Vec<f32>>();
@@ -243,13 +290,16 @@ fn spawn_transcriber(app: AppHandle, model_dir: PathBuf) -> Sender<Vec<f32>> {
             }
         };
         for samples in rx {
+            let backup = save_backup(&app, &samples);
+            let started = std::time::Instant::now();
             let result = match model.as_mut() {
-                Some(m) => m
-                    .transcribe_with(&samples, &ParakeetParams::default())
-                    .map(|r| r.text.trim().to_string())
-                    .map_err(|e| e.to_string()),
+                Some(m) => transcribe(m, &samples),
                 None => Err("Modell nicht geladen".into()),
             };
+            logf!("Transkription dauerte {:.1?}", started.elapsed());
+            if let (Err(_), Some(path)) = (&result, &backup) {
+                logf!("Aufnahme gesichert unter {}", path.display());
+            }
             let ok = match result {
                 Ok(text) if text.is_empty() => {
                     logf!("Nichts erkannt (Stille?)");
